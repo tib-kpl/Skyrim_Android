@@ -1,0 +1,81 @@
+name: Release APK
+
+# Builds signed release APKs and publishes them on the GitHub Releases page.
+# Runs on a self-hosted runner because gen/ (recompiled game code, ~340 MB) is
+# derived from the game's own files and cannot be committed.
+#
+# Runner:  labels [self-hosted, linux, skyrim]; ANDROID_HOME set; NDK 29.0.14206865,
+#          CMake 3.22.1, JDK 17+.
+# Repo variable SKYRIM_GEN_DIR: absolute path of the generated gen/ directory.
+# Repo secrets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "images/**", "LICENSE.md"]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: [self-hosted, linux, skyrim]
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Link recompiled sources (gen/)
+        run: |
+          test -n "${{ vars.SKYRIM_GEN_DIR }}" || { echo "repo variable SKYRIM_GEN_DIR is not set" >&2; exit 1; }
+          test -d "${{ vars.SKYRIM_GEN_DIR }}" || { echo "missing: ${{ vars.SKYRIM_GEN_DIR }}" >&2; exit 1; }
+          ln -sfn "${{ vars.SKYRIM_GEN_DIR }}" gen
+
+      - name: Decode signing keystore
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }}" >> "$GITHUB_ENV"
+
+      - name: Build signed release APKs
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          mkdir -p "$RUNNER_TEMP/out"
+          ./gradlew --no-daemon assembleRelease -PndkVersion=29.0.14206865
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/out/Skyrim-$TAG.apk"
+          ./gradlew --no-daemon assembleRelease -PndkVersion=29.0.14206865 -Pdual=true
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/out/Skyrim-Dual-$TAG.apk"
+
+      - name: Verify signature
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          for f in "$RUNNER_TEMP"/out/*.apk; do
+            "$BT/apksigner" verify --print-certs "$f" | grep -q "CN=tib-kpl" \
+              || { echo "$f is not signed with the release key" >&2; exit 1; }
+          done
+
+      - name: Publish GitHub release
+        run: |
+          cd "$RUNNER_TEMP/out"
+          sha256sum *.apk > SHA256SUMS.txt
+          NOTES="Signed release build of ${GITHUB_SHA::7}. Needs your own copy of the game files (none are included)."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.apk SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" *.apk SHA256SUMS.txt --target "$GITHUB_SHA" \
+              --title "$TAG" --notes "$NOTES" --latest
+          fi
+
+      - name: Cleanup keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
