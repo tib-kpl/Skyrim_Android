@@ -188,6 +188,10 @@ public class LauncherActivity extends Activity {
             else { pendingPick = true; requestStorage(); }
         });
         root.addView(pick);
+        Button appDir = new Button(this);
+        appDir.setText("Use the app folder (internal / SD card)");
+        appDir.setOnClickListener(v -> chooseAppFolder());
+        root.addView(appDir);
 
         text(root, "Options", 20, true);
         Spinner preset = spinner(root, "preset", "Detail", PRESETS, 0);
@@ -304,6 +308,41 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    /* The app's own Android/data/<pkg>/files folder on the internal storage or on
+     * an SD card / USB volume (index 0 of getExternalFilesDirs is the internal one).
+     * The game folder becomes <that folder>/game; the port's saves and log follow it. */
+    private void chooseAppFolder() {
+        File[] dirs = getExternalFilesDirs(null);
+        final List<File> vols = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        for (int i = 0; i < dirs.length; i++) {
+            File d = dirs[i];
+            if (d == null || (i > 0 && !Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(d)))) continue;
+            long free = 0;
+            try { d.mkdirs(); free = new android.os.StatFs(d.getPath()).getAvailableBytes(); } catch (Exception ignored) {}
+            vols.add(d);
+            labels.add((i == 0 ? "Internal storage" : "SD card / USB" + (i > 1 ? " " + i : ""))
+                    + "  (" + String.format("%.1f GB free", free / 1073741824.0) + ")");
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Install game files in")
+                .setItems(labels.toArray(new String[0]), (dlg, which) -> {
+                    File game = new File(vols.get(which), "game");
+                    game.mkdirs();
+                    prefs.edit().putString("folder", game.getPath()).apply();
+                    refreshFolder();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private boolean inAppFolder(String path) {
+        if (path == null) return false;
+        for (File d : getExternalFilesDirs(null))
+            if (d != null && path.startsWith(d.getPath() + "/")) return true;
+        return false;
+    }
+
     private void openPicker() {
         startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_FOLDER);
     }
@@ -399,7 +438,8 @@ public class LauncherActivity extends Activity {
     private void refreshFolder() {
         String path = prefs.getString("folder", null);
         folderText.setText(path == null ? "No folder chosen yet. Copy your Skyrim folder (with the 3 extra files) "
-                + "anywhere outside Android/data, e.g. Internal storage/Skyrim, then choose it here." : path);
+                + "anywhere outside Android/data, e.g. Internal storage/Skyrim, then choose it here, "
+                + "or use the app folder (internal storage or SD card) and copy the files into its game folder." : path);
         List<String> bad = checkFolder(path);
         folderStatus.setText(bad.isEmpty() ? "Ready" : "Not ready: " + String.join(", ", bad));
         folderStatus.setTextColor(bad.isEmpty() ? Color.rgb(140, 200, 120) : Color.rgb(230, 150, 110));
@@ -416,9 +456,9 @@ public class LauncherActivity extends Activity {
     private int sel(String k) { return spinners.get(k).getSelectedItemPosition(); }
 
     private void play() {
-        if (!hasStorage()) { pendingPlay = true; requestStorage(); return; }
-        saveChoices();
         String folder = prefs.getString("folder", null);
+        if (!hasStorage() && !inAppFolder(folder)) { pendingPlay = true; requestStorage(); return; }
+        saveChoices();
         File save = new File(folder, "port/save");
         File iniDir = new File(save, "Documents/My Games/Skyrim");
         iniDir.mkdirs();
